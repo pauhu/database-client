@@ -19,16 +19,20 @@ def read_allow(path):
 
 def open_ro(db):
     if not os.path.isfile(db):
-        raise SystemExit("error: database file not found: " + db)
+        raise FileNotFoundError("database file not found: " + db)
     return sqlite3.connect("file:" + urllib.request.pathname2url(os.path.abspath(db)) + "?mode=ro", uri=True)
 
 
 def existing_tables(con):
-    """Ordinary tables only: no virtual tables, no shadow tables of a virtual table."""
-    rows = con.execute("SELECT name, sql FROM sqlite_master WHERE type='table'").fetchall()
-    virtual = [n for n, sql in rows if (sql or "").lstrip().upper().startswith("CREATE VIRTUAL")]
-    return {n for n, sql in rows if n not in virtual and not n.startswith("sqlite_")
-            and not any(n.startswith(v + "_") for v in virtual)}
+    """Ordinary tables only, as SQLite itself classifies them (not virtual, shadow or view).
+    Fails closed when SQLite is too old to classify."""
+    try:
+        rows = con.execute("PRAGMA table_list").fetchall()
+    except sqlite3.Error:
+        rows = []
+    if not rows:
+        raise sqlite3.OperationalError("this SQLite cannot classify tables (3.37 or newer is needed)")
+    return {r[1] for r in rows if r[0] == "main" and r[2] == "table" and not r[1].lower().startswith("sqlite_")}
 
 
 def lock(con, tables):
@@ -115,7 +119,13 @@ def _exchange(body, key, sid, proto):
     except (urllib.error.URLError, OSError) as e:
         raise McpError(str(e))
     with r:
-        text = _read(r, MAX_REPLY).decode("utf-8", "replace")
+        raw = _read(r, MAX_REPLY)
+        if "id" not in body and (r.status != 202 or raw):
+            raise McpError("the server did not answer the notification with an empty 202")
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise McpError("the server reply is not UTF-8")
         return r.headers.get("Mcp-Session-Id"), text
 
 
@@ -147,9 +157,22 @@ def _float(x):
     return v
 
 
-def parse(text, want_id):
-    """The JSON-RPC reply with id want_id from an SSE or plain JSON body.
-    Raises McpError on a JSON-RPC error, a bad or incomplete body, or no matching reply."""
+def scrub(x, key):
+    """Remove the key from every decoded string (and object key) of a JSON value."""
+    if not key:
+        return x
+    if isinstance(x, str):
+        return x.replace(key, "[key]")
+    if isinstance(x, list):
+        return [scrub(v, key) for v in x]
+    if isinstance(x, dict):
+        return {scrub(k, key): scrub(v, key) for k, v in x.items()}
+    return x
+
+
+def parse(text, want_id, key=""):
+    """The JSON-RPC reply with id want_id from an SSE or plain JSON body, key removed.
+    Raises McpError on a JSON-RPC error, a bad or incomplete body, or no single matching reply."""
     t = text.replace("\r\n", "\n").replace("\r", "\n")
     if any(t.startswith(k) or ("\n" + k) in t for k in ("event:", "data:", "id:", "retry:")):
         if not t.endswith("\n\n"):
@@ -158,22 +181,27 @@ def parse(text, want_id):
                 for ev in t.split("\n\n")]
     else:
         msgs = [t]
-    found = None
-    for m in filter(None, (x.strip() for x in msgs)):
-        try:
+    found = []
+    try:
+        for m in filter(None, (x.strip() for x in msgs)):
             msg = json.loads(m, parse_constant=_bad_const, parse_float=_float)
-        except ValueError:
-            raise McpError("unreadable reply")
-        for x in msg if isinstance(msg, list) else [msg]:
-            if isinstance(x, dict) and type(x.get("id")) is int and x["id"] == want_id:
-                found = x
-    if found is None:
-        raise McpError("the server sent no reply for this request")
-    if found.get("error"):
-        raise McpError(json.dumps(found["error"])[:500])
-    if not isinstance(found.get("result"), dict):
+            for x in msg if isinstance(msg, list) else [msg]:
+                if not isinstance(x, dict) or x.get("jsonrpc") != "2.0":
+                    raise McpError("the server sent a message that is not JSON-RPC 2.0")
+                if "method" not in x and type(x.get("id")) is int and x["id"] == want_id:
+                    found.append(scrub(x, key))
+    except (ValueError, RecursionError):
+        raise McpError("unreadable reply")
+    if len(found) != 1:
+        raise McpError("the server sent no single reply for this request")
+    f = found[0]
+    if ("error" in f) == ("result" in f):
+        raise McpError("the server reply must hold exactly one of result and error")
+    if "error" in f:
+        raise McpError(json.dumps(f["error"])[:500])
+    if not isinstance(f["result"], dict):
         raise McpError("the server reply has no result")
-    return found
+    return f
 
 
 def call(key, method, params):
@@ -181,11 +209,11 @@ def call(key, method, params):
     sid, text = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
         "protocolVersion": PROTOCOL, "capabilities": {},
         "clientInfo": {"name": "pauhu-db", "version": "0.1.0"}}}, key)
-    if parse(text, 1)["result"].get("protocolVersion") != PROTOCOL:
+    if parse(text, 1, key)["result"].get("protocolVersion") != PROTOCOL:
         raise McpError("the server uses a protocol version this client does not support")
     post({"jsonrpc": "2.0", "method": "notifications/initialized"}, key, sid, PROTOCOL)
     text = post({"jsonrpc": "2.0", "id": 2, "method": method, "params": params}, key, sid, PROTOCOL)[1]
-    return json.dumps(parse(text, 2), indent=2, ensure_ascii=False)
+    return json.dumps(parse(text, 2, key), indent=2, ensure_ascii=False)
 
 
 def main(argv=None):
@@ -202,7 +230,7 @@ def main(argv=None):
     t = sub.add_parser("tables")
     t.add_argument("--allow", required=True)
     args = p.parse_args(argv)
-    key_seen = []
+    key_seen = [os.environ["PAUHU_DEV_KEY"]] if os.environ.get("PAUHU_DEV_KEY") else []
     def out(text, err=False):
         for k in key_seen:
             text = text.replace(k, "[key]")
@@ -211,8 +239,6 @@ def main(argv=None):
         k = os.environ.get("PAUHU_DEV_KEY")
         if not k:
             print("error: set PAUHU_DEV_KEY (get a free key at https://api.pauhu.ai/v1/dev/github/start)", file=sys.stderr)
-        else:
-            key_seen.append(k)
         return k
     if args.cmd == "tools":
         key = need_key()
@@ -226,9 +252,9 @@ def main(argv=None):
     try:
         allowed = read_allow(args.allow)
     except OSError as e:
-        print("error: " + str(e), file=sys.stderr); return 2
+        out("error: " + str(e), True); return 2
     if args.cmd == "tables":
-        print("\n".join(allowed)); return 0
+        out("\n".join(allowed)); return 0
     key = need_key()
     if not key:
         return 2
@@ -236,8 +262,8 @@ def main(argv=None):
         con = open_ro(args.db)
         rows = pick_rows(con, set(allowed), args.table or allowed, args.limit)
         con.close()
-    except (PermissionError, LookupError, ValueError, sqlite3.Error) as e:
-        print("error: " + str(e), file=sys.stderr); return 1
+    except (OSError, LookupError, ValueError, sqlite3.Error) as e:
+        out("error: " + str(e), True); return 1
     try:
         out(call(key, "tools/call", {"name": args.tool, "arguments": {"question": args.question, "rows": rows}}))
     except (McpError, ValueError) as e:

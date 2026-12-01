@@ -216,7 +216,7 @@ def test_http_error_body_not_shown(env, srv, capsys):
 def test_redirect_not_followed(env, srv, capsys):
     other = Srv(lambda h, n, b: send(h, 200, INIT))
     try:
-        srv(lambda h, n, b: send(h, 307, "", extra=[("Location", other.url)]))
+        srv(lambda h, n, b: send(h, 302, "", extra=[("Location", other.url)]))
         assert cli.main(ARGS(env)) == 1
         assert other.seen == []
         assert "redirect" in capsys.readouterr().err
@@ -243,6 +243,11 @@ def test_deadline(env, srv, monkeypatch, capsys):
     '{"jsonrpc":"2.0","id":2,"result":{"x":NaN}}',        # NaN
     '{"jsonrpc":"2.0","id":2,"result":{"x":1e999}}',      # overflow
     '',                                                   # empty
+    '{"jsonrpc":"1.0","id":2,"result":{"x":1}}',          # wrong version
+    '[{"jsonrpc":"2.0","id":2,"result":{}},{"jsonrpc":"2.0","id":2,"result":{}}]',  # duplicate id
+    '{"jsonrpc":"2.0","id":2,"result":{},"error":{"code":1,"message":"m"}}',  # both
+    '{"jsonrpc":"2.0","id":2,"result":{"x":',             # malformed JSON
+    "[" * 100000,                                         # deep nesting
     'data: {"jsonrpc":"2.0","id":2,"result":{"x":1}}',    # event not terminated
 ])
 def test_strict_replies(env, srv, capsys, tail):
@@ -254,3 +259,90 @@ def test_protocol_mismatch(env, srv, capsys):
     srv(lambda h, n, b: send(h, 200, '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"1999-01-01"}}'))
     assert cli.main(ARGS(env)) == 1
     assert "protocol" in capsys.readouterr().err
+
+
+def test_escaped_key_redacted(env, srv, monkeypatch, capsys):
+    key = 'sec"ret\\k'
+    monkeypatch.setenv("PAUHU_DEV_KEY", key)
+    srv(lambda h, n, b: good(h, n, b, json.dumps({"jsonrpc": "2.0", "id": 2, "result": {"echo": key, key: 1}})))
+    monkeypatch.setenv("PAUHU_DEV_KEY", key)
+    assert cli.main(ARGS(env)) == 0
+    o = capsys.readouterr().out
+    assert 'sec"ret' not in o and 'sec\\"ret' not in o and "[key]" in o
+
+
+def test_local_error_redacted(env, monkeypatch, capsys):
+    monkeypatch.setenv("PAUHU_DEV_KEY", "SECRETKEY")
+    assert cli.main(["ask", "--tool", "ask", "--db", "/nope/SECRETKEY.db", "--allow", env[1], "q"]) == 1
+    cap = capsys.readouterr()
+    assert "SECRETKEY" not in cap.err and "not found" in cap.err
+    assert cli.main(["ask", "--tool", "ask", "--db", env[0], "--allow", "/nope/SECRETKEY", "q"]) == 2
+    assert "SECRETKEY" not in capsys.readouterr().err
+
+
+def test_shadow_table_any_case(tmp_path):
+    db = tmp_path / "f.db"
+    c = sqlite3.connect(db)
+    c.execute("create table secret(id integer primary key, v text)")
+    c.execute("create virtual table FT using fts5(v, content='secret', content_rowid='id')")
+    c.commit(); c.close()
+    con = cli.open_ro(str(db))
+    assert cli.existing_tables(con) == {"secret"}
+    with pytest.raises(LookupError):
+        cli.pick_rows(con, {"FT_data"}, ["FT_data"], 5)
+
+
+def test_invalid_utf8(env, srv):
+    def script(h, n, b):
+        if n < 3:
+            return good(h, n, b)
+        data = b'{"jsonrpc":"2.0","id":2,"result":{"x":"\xff"}}'
+        h.send_response(200); h.send_header("Content-Length", str(len(data))); h.end_headers(); h.wfile.write(data)
+    srv(script)
+    assert cli.main(ARGS(env)) == 1
+
+
+@pytest.mark.parametrize("code,body", [(200, ""), (202, "{}"), (500, "")])
+def test_notification_reply_checked(env, srv, code, body):
+    srv(lambda h, n, b: send(h, 200, INIT) if n == 1 else send(h, code, body))
+    assert cli.main(ARGS(env)) == 1
+
+
+def test_truncated_body(env, srv, capsys):
+    def script(h, n, b):
+        if n < 3:
+            return good(h, n, b)
+        h.send_response(200); h.send_header("Content-Length", "500"); h.end_headers()
+        h.wfile.write(b'{"jsonrpc":"2.0","id":2,'); h.wfile.flush(); h.close_connection = True
+    srv(script)
+    assert cli.main(ARGS(env)) == 1
+
+
+def test_slow_streaming_body_hits_deadline(env, srv, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "DEADLINE", 0.5)
+    def script(h, n, b):
+        if n < 3:
+            return good(h, n, b)
+        h.send_response(200); h.send_header("Content-Length", "100000"); h.end_headers()
+        try:
+            for _ in range(40):
+                h.wfile.write(b" " * 10); h.wfile.flush(); time.sleep(0.1)
+        except OSError:
+            pass
+    srv(script)
+    assert cli.main(ARGS(env)) == 1
+    assert "too long" in capsys.readouterr().err
+
+
+def test_chunked_reply_ok(env, srv, capsys):
+    def script(h, n, b):
+        if n < 3:
+            return good(h, n, b)
+        data = b'{"jsonrpc":"2.0","id":2,"result":{"content":"chunky"}}'
+        h.send_response(200); h.send_header("Transfer-Encoding", "chunked"); h.end_headers()
+        for part in (data[:10], data[10:]):
+            h.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+        h.wfile.write(b"0\r\n\r\n")
+    srv(script)
+    assert cli.main(ARGS(env)) == 0
+    assert "chunky" in capsys.readouterr().out
