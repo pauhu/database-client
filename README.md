@@ -62,3 +62,19 @@ This repository is one item on [the Pauhu Menu](https://github.com/pauhu), which
 ## Build Your Own Expansion Pack
 
 Fork this base pack and add your own tools; see [EXTENDING.md](EXTENDING.md). Keep the LICENSE and NOTICE files.
+
+## Install and use
+
+Needs Python 3.9+ and nothing else (standard library only).
+
+```sh
+pip install .
+read -rs PAUHU_DEV_KEY && export PAUHU_DEV_KEY   # paste your Pauhu developer key, never commit it
+printf 'orders\ncustomers\n' > allow.txt
+pauhu-db tables --allow allow.txt
+pauhu-db tools                      # lists the backend tools
+pauhu-db ask --tool ask --db shop.sqlite --allow allow.txt "Which customers ordered twice?"
+pauhu-db ask --tool ask --db shop.sqlite --allow allow.txt --table orders --limit 100 "Summarise these orders"
+```
+
+The database is opened read-only. Tables not listed in `allow.txt` are refused. At most 200 rows per table are read with a plain SELECT. The client sends the question and rows and prints the reply (MCP JSON-RPC: initialize, initialized, tools/call); without `PAUHU_DEV_KEY` it exits with code 2. Run the tests with `python3 -m pytest -q`.
