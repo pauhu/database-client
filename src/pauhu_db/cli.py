@@ -259,7 +259,7 @@ def main(argv=None):
     def need_key():
         k = os.environ.get("PAUHU_DEV_KEY")
         if not k:
-            print("error: set PAUHU_DEV_KEY (get a free key at https://api.pauhu.ai/v1/dev/github/start)", file=sys.stderr)
+            print("error: set PAUHU_DEV_KEY (get a free key at https://api.pauhu.dev/v1/dev/github/start)", file=sys.stderr)
         if k and not re.fullmatch(r"[\x21-\x7e]+", k):
             print("error: PAUHU_DEV_KEY has characters that are not allowed in a header", file=sys.stderr)
             return ""

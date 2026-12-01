@@ -27,7 +27,7 @@ Answers are made on the Pauhu backend. This repository holds only the client sid
 
 ## Keys
 
-Each developer uses their own key, from signing in with GitHub at https://api.pauhu.ai/v1/dev/github/start. Never commit a key; keep it in an environment variable. Terms: https://pauhu.dev/developer-terms/
+Each developer uses their own key, from signing in with GitHub at https://api.pauhu.dev/v1/dev/github/start. Never commit a key; keep it in an environment variable. Terms: https://pauhu.dev/developer-terms/
 
 ## Names
 
