@@ -20,7 +20,8 @@ def read_allow(path):
 def open_ro(db):
     if not os.path.isfile(db):
         raise FileNotFoundError("database file not found: " + db)
-    return sqlite3.connect("file:" + urllib.request.pathname2url(os.path.abspath(db)) + "?mode=ro", uri=True)
+    return sqlite3.connect("file:" + urllib.request.pathname2url(os.path.abspath(db)) + "?mode=ro", uri=True,
+                           isolation_level=None)
 
 
 def existing_tables(con):
@@ -39,7 +40,7 @@ def lock(con, tables):
     """After this, the connection can read only the given tables."""
     ok = {t.lower() for t in tables}
     def auth(action, a1, a2, db, src):
-        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION):
+        if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_FUNCTION, sqlite3.SQLITE_TRANSACTION):
             return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_READ and (a1 or "").lower() in ok:
             return sqlite3.SQLITE_OK
@@ -59,17 +60,23 @@ def pick_rows(con, allowed, tables, limit):
     if not 1 <= limit <= MAX_ROWS:
         raise ValueError("limit must be 1..%d" % MAX_ROWS)
     out = {}
-    have = existing_tables(con)
-    for t in tables:
-        if t not in allowed or not IDENT.match(t):
-            raise PermissionError("table not allowed: " + t)
-        if t not in have:
-            raise LookupError("no such table: " + t)
-    lock(con, [t for t in tables if t in have])
-    for t in tables:
-        cur = con.execute('SELECT * FROM "%s" LIMIT ?' % t, (limit,))
-        cols = [c[0] for c in cur.description]
-        out[t] = [{c: cell(v) for c, v in zip(cols, r)} for r in cur.fetchall()]
+    # One read transaction: the table kinds checked below are the ones read.
+    con.execute("BEGIN")
+    try:
+        con.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        have = existing_tables(con)
+        for t in tables:
+            if t not in allowed or not IDENT.match(t):
+                raise PermissionError("table not allowed")
+            if t not in have:
+                raise LookupError("no such table")
+        lock(con, [t for t in tables if t in have])
+        for t in tables:
+            cur = con.execute('SELECT * FROM "%s" LIMIT ?' % t, (limit,))
+            cols = [c[0] for c in cur.description]
+            out[t] = [{c: cell(v) for c, v in zip(cols, r)} for r in cur.fetchall()]
+    finally:
+        con.execute("ROLLBACK")
     return out
 
 
@@ -117,7 +124,7 @@ def _exchange(body, key, sid, proto):
     except http.client.HTTPException as e:
         raise McpError("the server connection broke off (%s)" % type(e).__name__)
     except (urllib.error.URLError, OSError) as e:
-        raise McpError(str(e))
+        raise McpError("cannot reach the server (%s)" % type(e).__name__)
     with r:
         raw = _read(r, MAX_REPLY)
         if "id" not in body and (r.status != 202 or raw):
@@ -159,15 +166,21 @@ def _float(x):
 
 def scrub(x, key):
     """Remove the key from every decoded string (and object key) of a JSON value."""
-    if not key:
-        return x
     if isinstance(x, str):
-        return x.replace(key, "[key]")
+        x.encode("utf-8")  # a lone surrogate raises UnicodeEncodeError (a ValueError)
+        return x.replace(key, "[key]") if key else x
     if isinstance(x, list):
         return [scrub(v, key) for v in x]
     if isinstance(x, dict):
         return {scrub(k, key): scrub(v, key) for k, v in x.items()}
     return x
+
+
+def _members(pairs):
+    d = dict(pairs)
+    if len(d) != len(pairs):
+        raise ValueError("duplicate member")
+    return d
 
 
 def parse(text, want_id, key=""):
@@ -184,7 +197,7 @@ def parse(text, want_id, key=""):
     found = []
     try:
         for m in filter(None, (x.strip() for x in msgs)):
-            msg = json.loads(m, parse_constant=_bad_const, parse_float=_float)
+            msg = json.loads(m, parse_constant=_bad_const, parse_float=_float, object_pairs_hook=_members)
             for x in msg if isinstance(msg, list) else [msg]:
                 if not isinstance(x, dict) or x.get("jsonrpc") != "2.0":
                     raise McpError("the server sent a message that is not JSON-RPC 2.0")
@@ -216,8 +229,14 @@ def call(key, method, params):
     return json.dumps(parse(text, 2, key), indent=2, ensure_ascii=False)
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):  # never echo argv: it may hold a secret
+        print("error: invalid command line (try --help)", file=sys.stderr)
+        raise SystemExit(2)
+
+
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="pauhu-db")
+    p = _Parser(prog="pauhu-db")
     sub = p.add_subparsers(dest="cmd", required=True)
     a = sub.add_parser("ask")
     a.add_argument("question")
@@ -252,7 +271,7 @@ def main(argv=None):
     try:
         allowed = read_allow(args.allow)
     except OSError as e:
-        out("error: " + str(e), True); return 2
+        out("error: cannot read the allow file", True); return 2
     if args.cmd == "tables":
         out("\n".join(allowed)); return 0
     key = need_key()
@@ -262,8 +281,16 @@ def main(argv=None):
         con = open_ro(args.db)
         rows = pick_rows(con, set(allowed), args.table or allowed, args.limit)
         con.close()
-    except (OSError, LookupError, ValueError, sqlite3.Error) as e:
+    except FileNotFoundError:
+        out("error: database file not found", True); return 1
+    except PermissionError:
+        out("error: table not allowed", True); return 1
+    except LookupError:
+        out("error: no such table", True); return 1
+    except ValueError as e:  # our own fixed messages only
         out("error: " + str(e), True); return 1
+    except (OSError, sqlite3.Error):
+        out("error: cannot read the database", True); return 1
     try:
         out(call(key, "tools/call", {"name": args.tool, "arguments": {"question": args.question, "rows": rows}}))
     except (McpError, ValueError) as e:

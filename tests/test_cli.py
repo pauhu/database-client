@@ -245,7 +245,9 @@ def test_deadline(env, srv, monkeypatch, capsys):
     '',                                                   # empty
     '{"jsonrpc":"1.0","id":2,"result":{"x":1}}',          # wrong version
     '[{"jsonrpc":"2.0","id":2,"result":{}},{"jsonrpc":"2.0","id":2,"result":{}}]',  # duplicate id
-    '{"jsonrpc":"2.0","id":2,"result":{},"error":{"code":1,"message":"m"}}',  # both
+    '{"jsonrpc":"2.0","id":2,"result":{},"error":{}}',  # both, empty error object
+    '{"jsonrpc":"2.0","id":2,"id":2,"result":{}}',        # duplicate member
+    '{"jsonrpc":"2.0","id":2,"result":{"x":"\\ud800"}}',    # lone surrogate
     '{"jsonrpc":"2.0","id":2,"result":{"x":',             # malformed JSON
     "[" * 100000,                                         # deep nesting
     'data: {"jsonrpc":"2.0","id":2,"result":{"x":1}}',    # event not terminated
@@ -304,8 +306,13 @@ def test_invalid_utf8(env, srv):
 
 @pytest.mark.parametrize("code,body", [(200, ""), (202, "{}"), (500, "")])
 def test_notification_reply_checked(env, srv, code, body):
-    srv(lambda h, n, b: send(h, 200, INIT) if n == 1 else send(h, code, body))
+    def script(h, n, b):
+        if n == 1: send(h, 200, INIT)
+        elif n == 2: send(h, code, body)
+        else: send(h, 200, '{"jsonrpc":"2.0","id":2,"result":{"content":"late"}}')
+    s = srv(script)
     assert cli.main(ARGS(env)) == 1
+    assert len(s.seen) == 2  # the third request was never made
 
 
 def test_truncated_body(env, srv, capsys):
@@ -313,7 +320,7 @@ def test_truncated_body(env, srv, capsys):
         if n < 3:
             return good(h, n, b)
         h.send_response(200); h.send_header("Content-Length", "500"); h.end_headers()
-        h.wfile.write(b'{"jsonrpc":"2.0","id":2,'); h.wfile.flush(); h.close_connection = True
+        h.wfile.write(b'{"jsonrpc":"2.0","id":2,"result":{"content":"x"}}'); h.wfile.flush(); h.close_connection = True
     srv(script)
     assert cli.main(ARGS(env)) == 1
 
@@ -346,3 +353,53 @@ def test_chunked_reply_ok(env, srv, capsys):
     srv(script)
     assert cli.main(ARGS(env)) == 0
     assert "chunky" in capsys.readouterr().out
+
+
+def test_chunked_missing_final_chunk(env, srv):
+    def script(h, n, b):
+        if n < 3:
+            return good(h, n, b)
+        data = b'{"jsonrpc":"2.0","id":2,"result":{"content":"x"}}'
+        h.send_response(200); h.send_header("Transfer-Encoding", "chunked"); h.end_headers()
+        h.wfile.write(b"%x\r\n%s\r\n" % (len(data), data)); h.wfile.flush(); h.close_connection = True
+    srv(script)
+    assert cli.main(ARGS(env)) == 1
+
+
+def test_argparse_error_does_not_echo_key(monkeypatch, capsys):
+    monkeypatch.setenv("PAUHU_DEV_KEY", "SECRETKEY")
+    with pytest.raises(SystemExit) as e:
+        cli.main(["ask", "--limit", "SECRETKEY"])
+    assert e.value.code == 2
+    assert "SECRETKEY" not in capsys.readouterr().err
+
+
+def test_escaped_key_in_local_paths(env, monkeypatch, capsys):
+    key = 'sec"ret'
+    monkeypatch.setenv("PAUHU_DEV_KEY", key)
+    assert cli.main(["ask", "--tool", "ask", "--db", env[0], "--allow", "/nope/" + key, "q"]) == 2
+    assert cli.main(["ask", "--tool", "ask", "--db", "/nope/" + key, "--allow", env[1], "q"]) == 1
+    assert cli.main(["ask", "--tool", "ask", "--db", env[0], "--allow", env[1], "--table", key, "q"]) == 1
+    e = capsys.readouterr().err
+    assert 'sec"ret' not in e and 'sec\\"ret' not in e
+
+
+def test_classification_and_read_share_one_transaction(tmp_path, monkeypatch):
+    db = tmp_path / "r.db"
+    c = sqlite3.connect(db)
+    c.execute("create table t(a)"); c.execute("insert into t values(1)"); c.commit(); c.close()
+    real = cli.existing_tables
+    res = {}
+    def spy(con):
+        r = real(con)
+        w = sqlite3.connect(db, timeout=0.2)
+        try:
+            w.execute("drop table t"); w.commit(); res["w"] = "committed"
+        except sqlite3.OperationalError:
+            res["w"] = "blocked"
+        finally:
+            w.close()
+        return r
+    monkeypatch.setattr(cli, "existing_tables", spy)
+    cli.pick_rows(cli.open_ro(str(db)), {"t"}, ["t"], 5)
+    assert res["w"] == "blocked"
