@@ -27,7 +27,6 @@ For developers and analysts working with SQL databases. The client provides a wa
 ## Backend Tools It Uses
 
 - `ask`: Questions about data.
-- `pauhu_code`: SQL and database questions.
 
 ## Example
 
@@ -39,9 +38,9 @@ How can I calculate monthly revenue from an orders table without changing its co
   "id": 1,
   "method": "tools/call",
   "params": {
-    "name": "pauhu_code",
+    "name": "ask",
     "arguments": {
-      "intent": "How can I calculate monthly revenue from an orders table without changing its contents?"
+      "question": "How can I calculate monthly revenue from an orders table without changing its contents?"
     }
   }
 }
