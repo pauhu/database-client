@@ -119,6 +119,8 @@ def _exchange(body, key, sid, proto):
     data = json.dumps(body, allow_nan=False).encode()
     try:
         r = _open(urllib.request.Request(ENDPOINT, data, h), timeout=60)
+    except ValueError:
+        raise McpError("the request could not be built")  # raw text may hold the key
     except urllib.error.HTTPError as e:
         raise McpError("HTTP %d" % e.code)  # the error body is untrusted and not shown
     except http.client.HTTPException as e:
@@ -258,6 +260,9 @@ def main(argv=None):
         k = os.environ.get("PAUHU_DEV_KEY")
         if not k:
             print("error: set PAUHU_DEV_KEY (get a free key at https://api.pauhu.ai/v1/dev/github/start)", file=sys.stderr)
+        if k and not re.fullmatch(r"[\x21-\x7e]+", k):
+            print("error: PAUHU_DEV_KEY has characters that are not allowed in a header", file=sys.stderr)
+            return ""
         return k
     if args.cmd == "tools":
         key = need_key()
@@ -270,7 +275,7 @@ def main(argv=None):
         return 0
     try:
         allowed = read_allow(args.allow)
-    except OSError as e:
+    except (OSError, ValueError):
         out("error: cannot read the allow file", True); return 2
     if args.cmd == "tables":
         out("\n".join(allowed)); return 0
@@ -293,8 +298,10 @@ def main(argv=None):
         out("error: cannot read the database", True); return 1
     try:
         out(call(key, "tools/call", {"name": args.tool, "arguments": {"question": args.question, "rows": rows}}))
-    except (McpError, ValueError) as e:
+    except McpError as e:
         out("error: " + str(e), True); return 1
+    except ValueError:
+        out("error: the request could not be built", True); return 1
     return 0
 
 
