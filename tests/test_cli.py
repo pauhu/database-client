@@ -374,14 +374,24 @@ def test_argparse_error_does_not_echo_key(monkeypatch, capsys):
     assert "SECRETKEY" not in capsys.readouterr().err
 
 
-def test_escaped_key_in_local_paths(env, monkeypatch, capsys):
-    key = 'sec"re\\t'
+@pytest.mark.parametrize("which,code,msg", [
+    ("allow", 2, "error: cannot read the allow file"),
+    ("db", 1, "error: database file not found"),
+    ("table", 1, "error: table not allowed"),
+])
+def test_escaped_key_in_local_paths(env, monkeypatch, capsys, which, code, msg):
+    key = 'sec"re\\t'  # repr() of a path holding it shows the backslash doubled
     monkeypatch.setenv("PAUHU_DEV_KEY", key)
-    assert cli.main(["ask", "--tool", "ask", "--db", env[0], "--allow", "/nope/" + key, "q"]) == 2
-    assert cli.main(["ask", "--tool", "ask", "--db", "/nope/" + key, "--allow", env[1], "q"]) == 1
-    assert cli.main(["ask", "--tool", "ask", "--db", env[0], "--allow", env[1], "--table", key, "q"]) == 1
-    e = capsys.readouterr().err
-    assert 'sec"re' not in e and 'sec\\"re' not in e and "re\\\\t" not in e
+    a = {"allow": env[1], "db": env[0]}
+    extra = []
+    if which == "allow":
+        a["allow"] = "/nope/" + key
+    elif which == "db":
+        a["db"] = "/nope/" + key
+    else:
+        extra = ["--table", key]
+    assert cli.main(["ask", "--tool", "ask", "--db", a["db"], "--allow", a["allow"], *extra, "q"]) == code
+    assert capsys.readouterr().err.strip() == msg
 
 
 def test_classification_and_read_share_one_transaction(tmp_path, monkeypatch):
@@ -415,14 +425,15 @@ def test_bad_header_key(env, monkeypatch, capsys, cmd):
     assert "abc" not in e and "def" not in e
 
 
-def test_transport_valueerror_not_printed(env, monkeypatch, capsys):
-    monkeypatch.setenv("PAUHU_DEV_KEY", "SECRETKEY")
+@pytest.mark.parametrize("cmd", ["ask", "tools"])
+def test_transport_valueerror_not_printed(env, monkeypatch, capsys, cmd):
+    key = "SEC\\RET"
+    monkeypatch.setenv("PAUHU_DEV_KEY", key)
     def boom(*a, **k):
-        raise ValueError("bad SECRETKEY\\x")
+        raise ValueError("bad " + repr(key))  # shows SEC\\\\RET, which plain replace misses
     monkeypatch.setattr(cli, "_open", boom)
-    assert cli.main(ARGS(env)) == 1
-    assert cli.main(["tools"]) == 1
-    assert "SECRETKEY" not in capsys.readouterr().err
+    assert cli.main(ARGS(env) if cmd == "ask" else ["tools"]) == 1
+    assert capsys.readouterr().err.strip() == "error: the request could not be built"
 
 
 def test_allow_file_bad_utf8(env, tmp_path, monkeypatch, capsys):
